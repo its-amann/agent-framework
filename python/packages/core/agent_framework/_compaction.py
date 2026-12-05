@@ -44,7 +44,7 @@ GROUP_TOKEN_COUNT_BASIS_KEY = "token_count_basis"  # ruff:ignore[hardcoded-passw
 # stamped with an older basis are recomputed instead of reused: annotations
 # survive Message.to_dict()/from_dict() round-trips, so without the basis a
 # transcript annotated before a serialization change keeps its stale counts.
-TOKEN_COUNT_BASIS_VERSION = 2
+TOKEN_COUNT_BASIS_VERSION = 3
 EXCLUDED_KEY = "_excluded"
 EXCLUDE_REASON_KEY = "_exclude_reason"
 SUMMARY_OF_MESSAGE_IDS_KEY = "_summary_of_message_ids"
@@ -1072,6 +1072,9 @@ def _serialize_content(content: Content) -> dict[str, Any]:
         payload.pop("protected_data", None)
     additional_properties = payload.get("additional_properties")
     if isinstance(additional_properties, dict) and additional_properties:
+        # _mcp retains this host-only payload separately from the model-facing result.
+        # Remove it from the serialized copy before traversing reasoning metadata.
+        cast("dict[str, Any]", additional_properties).pop("_mcp_tool_result_host_payload", None)
         filtered_properties = _strip_opaque_reasoning_payload(additional_properties)
         payload["additional_properties"] = filtered_properties or {}
     return payload

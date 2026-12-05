@@ -625,6 +625,81 @@ def test_annotate_message_groups_token_counts_ignore_encrypted_content_in_additi
     assert _token_count(with_message) == _token_count(without_message)
 
 
+@pytest.mark.parametrize("host_payload", ["x" * 4096, {"content": [{"text": "x" * 4096}]}], ids=["text", "structured"])
+def test_compaction_counts_only_model_visible_mcp_result(host_payload: Any) -> None:
+    import json
+
+    from agent_framework._mcp import _MCP_TOOL_RESULT_HOST_PAYLOAD_KEY
+
+    # A similarly named key inside visible data is not host metadata.
+    visible = {"details": {_MCP_TOOL_RESULT_HOST_PAYLOAD_KEY: "visible text" * 64}}
+    result = Content.from_function_result("c1", result="five names", additional_properties=visible)
+    expected = Message(role="tool", contents=[Content.from_dict(result.to_dict())])
+    result.additional_properties[_MCP_TOOL_RESULT_HOST_PAYLOAD_KEY] = host_payload
+    actual = Message(role="tool", contents=[result])
+    original_content = result.to_dict()
+    tokenizer = CharacterEstimatorTokenizer()
+
+    annotate_message_groups([expected], tokenizer=tokenizer)
+    annotate_message_groups([actual], tokenizer=tokenizer)
+
+    assert _token_count(actual) == _token_count(expected)
+    assert json.loads(_serialize_message(actual))["contents"][0]["additional_properties"] == visible
+    assert result.to_dict() == original_content
+
+
+@pytest.mark.parametrize("restored", [False, True], ids=["fresh", "cached-basis-2"])
+async def test_compaction_preserves_conversation_with_large_mcp_host_payload(restored: bool) -> None:
+    import json
+
+    from agent_framework._compaction import TOKEN_COUNT_BASIS_VERSION
+    from agent_framework._mcp import _MCP_TOOL_RESULT_HOST_PAYLOAD_KEY
+
+    tokenizer = CharacterEstimatorTokenizer()
+    messages = [
+        Message(role="user", contents=["List the first 5 names."]),
+        Message(
+            role="assistant",
+            contents=[Content.from_function_call("c1", name="list_names", arguments="{}")],
+        ),
+        Message(role="tool", contents=[Content.from_function_result("c1", result="x" * 1000)]),
+    ]
+    annotate_message_groups(messages, tokenizer=tokenizer)
+    expected_count = included_token_count(messages)
+    host_payload = {"content": [{"text": "y" * 400000}]}
+    messages[-1].contents[0].additional_properties[_MCP_TOOL_RESULT_HOST_PAYLOAD_KEY] = host_payload
+
+    if restored:
+        for message in messages:
+            # Recreate the persisted basis-2 estimate, including the host payload.
+            serialized = json.loads(_serialize_message(message))
+            if message.role == "tool":
+                serialized["contents"][0]["additional_properties"][_MCP_TOOL_RESULT_HOST_PAYLOAD_KEY] = host_payload
+            annotation = message.additional_properties[GROUP_ANNOTATION_KEY]
+            annotation[GROUP_TOKEN_COUNT_KEY] = tokenizer.count_tokens(
+                json.dumps(serialized, ensure_ascii=False, sort_keys=True)
+            )
+            annotation["token_count_basis"] = 2
+        assert messages[-1].additional_properties[GROUP_ANNOTATION_KEY][GROUP_TOKEN_COUNT_KEY] > 60000
+        messages = [Message.from_dict(message.to_dict()) for message in messages]
+    else:
+        for message in messages:
+            message.additional_properties.pop(GROUP_ANNOTATION_KEY)
+
+    kept = await apply_compaction(
+        messages,
+        strategy=TruncationStrategy(max_n=60000, compact_to=40000, tokenizer=tokenizer),
+    )
+
+    assert [message.role for message in kept] == ["user", "assistant", "tool"]
+    assert included_token_count(messages) == expected_count
+    assert messages[-1].contents[0].additional_properties[_MCP_TOOL_RESULT_HOST_PAYLOAD_KEY] == host_payload
+    assert all(
+        message.additional_properties[GROUP_ANNOTATION_KEY]["token_count_basis"] == TOKEN_COUNT_BASIS_VERSION
+        for message in messages
+    )
+
+
 def test_annotate_message_groups_token_counts_keep_clear_text_reasoning_details() -> None:
     import json
 
